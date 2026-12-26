@@ -48,6 +48,16 @@ int main() {
              2,  4,  5, 70, 71,
         };
         GGML_ASSERT(rows == expected);
+
+        // copy a range of a sequence, the copy keeps the shared cells when the source is removed
+        cells.seq_cp(0, 2, 11, 13);
+        GGML_ASSERT(cells.seq_n_cells(2) == 2);
+        GGML_ASSERT(cells.seq_pos_min(2) == 11 && cells.seq_pos_max(2) == 12);
+        GGML_ASSERT(cells.seq_has(71, 2) && cells.seq_has(2, 2));
+        cells.seq_rm(0, 0, 13);
+        GGML_ASSERT(cells.seq_n_cells(0) == 0);
+        GGML_ASSERT(cells.seq_n_cells(2) == 2);
+        GGML_ASSERT(cells.get_used() == 5);
     }
 
     llama_backend_init();

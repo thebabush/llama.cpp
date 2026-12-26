@@ -329,6 +329,18 @@ public:
         return res;
     }
 
+    // add seq_id_dst to the cells of seq_id_src at positions in [p0, p1)
+    void seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+        assert(seq_id_src >= 0);
+        assert(seq_id_src < LLAMA_MAX_SEQ);
+        assert(seq_id_src != seq_id_dst);
+
+        const auto & sp = seq_pos[seq_id_src];
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+            seq_add(it->second, seq_id_dst);
+        }
+    }
+
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
