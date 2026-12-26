@@ -729,6 +729,44 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return result;
 }
 
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<int32_t> & parents, std::vector<int32_t> & path, bool grammar_first) {
+    GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT(parents.size() == draft.size() && "parents must have one entry per draft token");
+
+    std::vector<llama_token> result;
+    path.clear();
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    int32_t node = -1;
+    while (true) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[node + 1], grammar_first);
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
+
+        // do not accept draft tokens after an EOG - they are not output but would stay in the context
+        if (llama_vocab_is_eog(vocab, id)) {
+            break;
+        }
+
+        // the children of a token come after it
+        size_t i = node + 1;
+        while (i < draft.size() && (parents[i] != node || draft[i] != id)) {
+            i++;
+        }
+        if (i == draft.size()) {
+            break;
+        }
+
+        node = i;
+        path.push_back(node);
+    }
+
+    return result;
+}
+
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     for (size_t k = 0; k < n; ++k) {
         if (data[k].id == id) {

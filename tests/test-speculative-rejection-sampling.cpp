@@ -1,4 +1,5 @@
 #include "sampling.h"
+#include "speculative.h"
 #include "llama.h"
 #include "common.h"
 #include "arg.h"
@@ -14,6 +15,45 @@
 
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
+
+// all nodes read the same logits, so with greedy sampling the target always picks the same token
+static int test_speculative_accept_tree(const llama_model * model, llama_context * ctx) {
+    common_params_sampling sampling;
+    sampling.temp = 0.0f;
+
+    common_sampler_ptr smpl(common_sampler_init(model, sampling));
+    if (!smpl) {
+        LOG_ERR("failed to initialize greedy sampler\n");
+        return 1;
+    }
+
+    const llama_token id    = common_sampler_sample(smpl.get(), ctx, -1);
+    const llama_token other = id == 0 ? 1 : 0;
+
+    struct test_case {
+        llama_tokens         draft;
+        std::vector<int32_t> parents;
+        std::vector<int32_t> path;
+    };
+
+    const std::vector<test_case> cases = {
+        { { other, id, id, other, id, other }, { -1, -1, 0, 1, 1, 4 }, { 1, 4 } }, // node 2 matches but its parent is rejected
+        { { id, id, other },                   { -1, 0, -1 },          { 0, 1 } }, // up to a leaf
+        { { other },                           { -1 },                 {} },
+    };
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto & tc = cases[i];
+        std::vector<int32_t> path;
+        const auto result = common_sampler_sample_and_accept_tree(smpl.get(), ctx, std::vector<int>(tc.draft.size() + 1, -1), tc.draft, tc.parents, path);
+        if (path != tc.path || result != llama_tokens(tc.path.size() + 1, id)) {
+            LOG_ERR("accept tree case %zu: unexpected path\n", i);
+            return 1;
+        }
+    }
+
+    return 0;
+}
 
 static int test_speculative_rejection_sampling(common_params & params, int n_trials) {
     params.sampling.backend_sampling = false;
@@ -33,6 +73,10 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     common_batch batch = common_batch_get_one(ctx_tgt, prompt);
     if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
         LOG_ERR("failed to decode the test prompt\n");
+        return 1;
+    }
+
+    if (test_speculative_accept_tree(model_tgt, ctx_tgt) != 0) {
         return 1;
     }
 
@@ -164,6 +208,45 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     return 0;
 }
 
+static int test_speculative_tree() {
+    // 2 positions, top_k = 2, one unused float at the end of each row
+    // position 1: 10 (p = 0.6), 11 (0.4), position 2: 20 (0.9 after 10, 0.5 after 11), 21 (0.1 after 10, 0.5 after 11)
+    const float t = 1.5f; // the temperature of the tree
+    const std::vector<float> lattice = {
+        10.0f, 11.0f, t*std::log(0.6f), t*std::log(0.4f), t*std::log(0.6f), t*std::log(0.4f), 0.0f,
+        21.0f, 20.0f, t*std::log(0.1f), t*std::log(0.9f), t*std::log(0.5f), t*std::log(0.5f), 0.0f,
+    };
+
+    struct test_case {
+        int32_t n_pos;
+        int32_t n_nodes;
+        float   p_min;
+        llama_tokens         tokens;
+        std::vector<int32_t> parents;
+    };
+
+    const std::vector<test_case> cases = {
+        { 2, 8, 0.0f, { 10, 20, 11, 20, 21, 21 }, { -1, 0, -1, 2, 2, 0 } }, // the whole lattice, the tie goes to the lower id
+        { 2, 3, 0.0f, { 10, 20, 11 },             { -1, 0, -1 } },
+        { 2, 8, 0.5f, { 10, 20 },                 { -1, 0 } },
+        { 1, 8, 0.0f, { 10, 11 },                 { -1, -1 } },
+        { 0, 8, 0.0f, {},                         {} },
+    };
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto & tc = cases[i];
+        llama_tokens         tokens;
+        std::vector<int32_t> parents;
+        common_speculative_build_tree(lattice.data(), 7, tc.n_pos, 2, tc.n_nodes, tc.p_min, tokens, parents);
+        if (tokens != tc.tokens || parents != tc.parents) {
+            LOG_ERR("draft tree case %zu: unexpected tree\n", i);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 struct parsed_args {
     int n_trials;
     std::vector<char *> argv;
@@ -211,6 +294,10 @@ int main(int argc, char ** argv) {
     const int fargc = (int) parsed->argv.size() - 1;
 
     if (!common_params_parse(fargc, parsed->argv.data(), params, LLAMA_EXAMPLE_COMMON)) {
+        return 1;
+    }
+
+    if (test_speculative_tree() != 0) {
         return 1;
     }
 

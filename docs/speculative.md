@@ -102,6 +102,11 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+With `--spec-draft-tree`, the same number of tokens is spent on a tree of the most probable paths instead of a single chain.
+`--spec-draft-p-min P` then stops the tree at the first path whose total probability falls below `P`.
+`llama-server` can verify a tree, other programs still get a chain. It is ignored with `--spec-draft-sampling probabilistic`.
+The branches use spare sequences of the target context, so more than one slot needs `--kv-unified`, and a sliding window (SWA) cache takes more memory.
+
 See:
 
 - #27816, #30663

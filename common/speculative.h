@@ -79,14 +79,26 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // index in result of each token's parent (-1: id_last), parents come first; set it to let draft-dflash2 draft a tree
+    // left empty when the draft is a chain
+    std::vector<int32_t> * result_parent = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+
+// build the draft tree with the most probable paths of a lattice, best path first
+// lattice: n_pos rows, n_stride floats apart, each has top_k token ids and then a top_k x top_k matrix score[predecessor][candidate]
+// stops at n_nodes tokens, or when the probability of the next path is below p_min
+void common_speculative_build_tree(
+        const float * lattice, size_t n_stride, int32_t n_pos, int32_t top_k, int32_t n_nodes, float p_min,
+        llama_tokens & tokens, std::vector<int32_t> & parents);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
 // process the batch and update the internal state of the speculative context
+// tokens with a seq_id that is out of range (e.g. -1) are skipped, only by the DFlash drafters
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`

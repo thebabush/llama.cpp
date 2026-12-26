@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool tree = false; // draft a tree of alternatives instead of a chain, if the drafter and the caller support it
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -491,6 +493,7 @@ struct common_params {
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
+    int32_t n_seq_spare           =     0; // extra sequences per parallel sequence, for the branches of draft trees (> 0 enables the unified KV cache)
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence

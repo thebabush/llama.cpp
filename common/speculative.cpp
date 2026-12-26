@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <queue>
 #include <random>
 #include <cinttypes>
 
@@ -1227,18 +1228,14 @@ public:
 
         const int32_t n_tokens = batch_in.size();
 
-        // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
-        std::vector<int32_t> i_batch_beg(n_seq, -1);
-        std::vector<int32_t> i_batch_end(n_seq, -1);
+        // the batch rows of each sequence, they can have gaps (e.g. the accepted path of a draft tree)
+        std::vector<std::vector<int32_t>> seq_rows(n_seq);
         for (int32_t k = 0; k < n_tokens; ++k) {
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
             if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
                 continue;
             }
-            i_batch_end[seq_id] = k;
-            if (i_batch_beg[seq_id] < 0) {
-                i_batch_beg[seq_id] = k;
-            }
+            seq_rows[seq_id].push_back(k);
         }
 
         auto * ctx_tgt = this->params.ctx_tgt;
@@ -1247,28 +1244,29 @@ public:
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0) {
+            const auto & rows = seq_rows[seq_id];
+            if (rows.empty()) {
                 continue;
             }
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            const int32_t n_rows = (int32_t) rows.size();
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
             // cache cannot free cells for it - skip it, the draft can jump over the gap
-            const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+            const bool pos_pinned = batch_in.tokens[rows.front()].pos[0] == batch_in.tokens[rows.back()].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
             }
 
             int32_t start_offset = 0;
             if (swa_bound > 0) {
-                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                const llama_pos pos_max = batch_in.tokens[rows.back()].pos[0];
                 start_offset = n_rows;
                 while (start_offset > 0 &&
-                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                        (int64_t) pos_max - (int64_t) batch_in.tokens[rows[start_offset - 1]].pos[0] < swa_bound) {
                     --start_offset;
                 }
                 if (start_offset > 0) {
-                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                    const llama_pos p_first = batch_in.tokens[rows[start_offset]].pos[0];
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
@@ -1282,7 +1280,7 @@ public:
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
+                        const int32_t   row        = rows[offset + i];
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
@@ -1308,14 +1306,14 @@ public:
                     }
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                        const float * src = layer + (size_t) rows[offset + i] * n_embd_tgt;
                         std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
                     }
                 }
 
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                    const llama_pos p = batch_in.tokens[rows[offset + i]].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
@@ -1688,6 +1686,76 @@ public:
     }
 };
 
+// the selector is overconfident, so a tree divides its scores by this before the softmax
+static constexpr float SPEC_TREE_TEMP = 1.5f;
+
+struct common_speculative_tree_path {
+    float       logp;
+    int32_t     pos;    // lattice row of the last token
+    int32_t     cand;   // its candidate index in that row
+    int32_t     parent; // node before the last token (-1: root)
+    llama_token id;
+
+    // ggml_top_k leaves candidates unordered, so break ties by token id and not by candidate index
+    bool operator<(const common_speculative_tree_path & other) const {
+        if (logp != other.logp) {
+            return logp < other.logp;
+        }
+        if (pos != other.pos) {
+            return pos > other.pos;
+        }
+        if (id != other.id) {
+            return id > other.id;
+        }
+        return parent > other.parent;
+    }
+};
+
+void common_speculative_build_tree(
+        const float * lattice, size_t n_stride, int32_t n_pos, int32_t top_k, int32_t n_nodes, float p_min,
+        llama_tokens & tokens, std::vector<int32_t> & parents) {
+    tokens.clear();
+    parents.clear();
+
+    std::priority_queue<common_speculative_tree_path> heap;
+
+    auto push_children = [&](int32_t parent, int32_t pos, int32_t predecessor, float logp) {
+        const float * row    = lattice + (size_t) pos * n_stride;
+        const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+        const float score_max = *std::max_element(scores, scores + top_k);
+        float sum = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            sum += std::exp((scores[k] - score_max) / SPEC_TREE_TEMP);
+        }
+        const float log_sum = std::log(sum);
+        for (int32_t k = 0; k < top_k; ++k) {
+            heap.push({ logp + (scores[k] - score_max) / SPEC_TREE_TEMP - log_sum, pos, k, parent, (llama_token) row[k] });
+        }
+    };
+
+    if (n_pos > 0) {
+        push_children(-1, 0, 0, 0.0f);
+    }
+
+    while ((int32_t) tokens.size() < n_nodes && !heap.empty()) {
+        const common_speculative_tree_path path = heap.top();
+        heap.pop();
+
+        if (std::exp(path.logp) < p_min) {
+            break;
+        }
+
+        const int32_t node = (int32_t) tokens.size();
+        tokens.push_back(path.id);
+        parents.push_back(path.parent);
+
+        if (path.pos + 1 < n_pos) {
+            push_children(node, path.pos + 1, path.cand, path.logp);
+        }
+    }
+}
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -1702,6 +1770,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+
+        if (this->params.tree && this->params.probabilistic) {
+            LOG_WRN("%s: --spec-draft-tree is ignored with --spec-draft-sampling probabilistic\n", __func__);
+            this->params.tree = false;
+        }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1774,6 +1847,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+            if (params.tree && dp.result_parent) {
+                common_speculative_build_tree(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_block_tokens - 1,
+                        selector_top_k, params.n_max, params.p_min, result, *dp.result_parent);
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
+                    dp.result_parent->clear();
+                }
+                continue;
+            }
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -3256,6 +3339,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.cache_type_k  = params_spec.cache_type_k;
     result.cache_type_v  = params_spec.cache_type_v;
+    result.n_seq_spare   = 0; // only the target context verifies draft trees
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
@@ -3642,6 +3726,7 @@ void common_speculative_draft(common_speculative * spec) {
 
         for (auto & dp : dparams) {
             GGML_ASSERT(!dp.drafting || dp.result->empty());
+            GGML_ASSERT(!dp.drafting || !dp.result_parent || dp.result_parent->empty());
 
             if (dp.drafting) {
                 n_drafting++;
@@ -3683,6 +3768,11 @@ void common_speculative_draft(common_speculative * spec) {
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
                             dp.result_q->resize(dp.n_max);
+                        }
+
+                        // parents come before their children, so the first nodes of a tree are a tree
+                        if (dp.result_parent && !dp.result_parent->empty()) {
+                            dp.result_parent->resize(dp.n_max);
                         }
                     }
                 }
