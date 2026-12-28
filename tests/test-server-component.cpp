@@ -867,6 +867,28 @@ static void test_server_prompt_reuse(testing & t) {
         t.assert_equal("cut at 50, pos_next", 0, res.pos_next);
     });
 
+    t.test("swa prefix shorter than window", [&](testing & t) {
+        // A date changed near the end of the system turn, before the first
+        // available checkpoint. All positions from zero are still live.
+        const auto prompt = make_prompt({{0, 10}});
+        auto res = prompt.get_reuse(4, true, 8, 0);
+        t.assert_true("use live prefix", res.ckpt == nullptr);
+        t.assert_equal("retain four matching tokens", 4, res.n_past);
+        t.assert_equal("next position", 4, res.pos_next);
+
+        res = prompt.get_reuse(4, false, 8, 0);
+        t.assert_equal("same short prompt before final logit replay", 4, res.n_past);
+        res = prompt.get_reuse(4, true, 8, 1);
+        t.assert_equal("first token missing", 0, res.n_past);
+        res = prompt.get_reuse(7, true, 8, 1);
+        t.assert_equal("position seven needs position zero", 0, res.n_past);
+        res = prompt.get_reuse(8, true, 8, 1);
+        t.assert_equal("position eight only needs positions one through seven", 8, res.n_past);
+
+        res = prompt.get_reuse(1, false, 0, 0);
+        t.assert_equal("do not replay a token on top of a recurrent state", 0, res.n_past);
+    });
+
     t.test("swa", [&](testing & t) {
         // n_swa is 8: the live state starts at 102, the checkpoint holds the positions 92 to 99
         const auto prompt = make_prompt({{92, 99}});

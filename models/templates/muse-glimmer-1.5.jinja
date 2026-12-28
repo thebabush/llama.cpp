@@ -193,9 +193,6 @@
     {%- set ns.rest = messages[1:] -%}
 {%- endif -%}
 {%- set sys = namespace(parts=['You are an open source large language model trained by Meta Superintelligence Labs', 'Knowledge cutoff: ' ~ cutoff_date ~ '.']) -%}
-{%- if current_date -%}
-    {%- set sys.parts = sys.parts + ['Current date: ' ~ current_date ~ '.'] -%}
-{%- endif -%}
 {%- if ns.instructions -%}
     {%- set sys.parts = sys.parts + [ns.instructions] -%}
 {%- endif -%}
@@ -209,6 +206,10 @@
     {%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.'] -%}
 {%- endif -%}
 {%- set sys.parts = sys.parts + [render_valid_recipients(tools) | trim] -%}
+{#- Keep the instructions and tool schemas in the reusable prefix across midnight. -#}
+{%- if current_date -%}
+    {%- set sys.parts = sys.parts + ['Current date: ' ~ current_date ~ '.'] -%}
+{%- endif -%}
 {{- '<|start|>system<|message|>' ~ sys.parts | join('\n\n') ~ '<|eot|>' -}}
 {%- for message in ns.rest -%}
     {%- set role = message['role'] -%}
