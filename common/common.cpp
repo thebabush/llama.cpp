@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1346,7 +1347,7 @@ void common_moe_cache_fit(common_params & params) {
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
                 const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level, params_dft.model.gguf_offset);
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
@@ -1779,6 +1780,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.cparams        =*/ &cparams_dft,
         /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
         /*.shares_compute =*/ params.speculative.draft.ctx_paired,
+        /*.gguf_offset    =*/ params_dft.model.gguf_offset,
     };
 
     common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -1799,7 +1801,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     common_fit_apply(params, mparams, cparams);
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = common_model_load(params.model.get_paths(), mparams, params.model.gguf_offset);
     if (model == NULL) {
         return;
     }
@@ -2268,7 +2270,30 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     return mparams;
 }
 
-struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
+common_model_file common_model_open(const std::string & path, uint64_t gguf_offset) {
+    common_model_file file(ggml_fopen(path.c_str(), "rb"), fclose);
+    if (!file || gguf_offset == 0) {
+        return file;
+    }
+#ifdef _WIN32
+    if (gguf_offset > INT64_MAX || _fseeki64(file.get(), (int64_t) gguf_offset, SEEK_SET) != 0) {
+#else
+    if (gguf_offset > (uint64_t) std::numeric_limits<off_t>::max() || fseeko(file.get(), (off_t) gguf_offset, SEEK_SET) != 0) {
+#endif
+        file.reset();
+    }
+    return file;
+}
+
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams,
+                                      uint64_t gguf_offset) {
+    if (gguf_offset != 0) {
+        if (paths.size() != 1) {
+            throw std::invalid_argument("an embedded model requires a single GGUF");
+        }
+        auto file = common_model_open(paths.front(), gguf_offset);
+        return file ? llama_model_load_from_file_ptr(file.get(), mparams) : nullptr;
+    }
     if (paths.size() == 1) {
         return llama_model_load_from_file(paths[0].c_str(), mparams);
     }

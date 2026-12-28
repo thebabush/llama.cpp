@@ -10,6 +10,7 @@
 
 #include <array>
 #include <list>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -322,6 +323,7 @@ struct common_params_model {
     std::string docker_repo = ""; // Docker repo
 
     std::vector<std::string> shards;
+    uint64_t gguf_offset = 0; // nonzero for a GGUF embedded after the main model
 
     std::vector<std::string> get_paths() const {
         std::vector<std::string> paths = { path };
@@ -1096,7 +1098,10 @@ void common_moe_cache_fit(common_params & params);
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
 
-struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
+using common_model_file = std::unique_ptr<FILE, decltype(&fclose)>;
+common_model_file common_model_open(const std::string & path, uint64_t gguf_offset);
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams,
+                                      uint64_t gguf_offset = 0);
 
 // clear LoRA adapters from context, then apply new list of adapters
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora);

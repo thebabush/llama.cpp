@@ -21,6 +21,9 @@ std::vector<enum common_speculative_type> common_speculative_types_from_gguf(con
 // Check the selected driver and sidecar header before sizing a target KV cache.
 bool common_speculative_supports_tree(const common_params_speculative & params);
 
+// Resolve an optional DFlash2 trailer when no external draft was requested.
+void common_speculative_resolve_embedded_draft(common_params & params);
+
 // convert string to type
 enum common_speculative_type common_speculative_type_from_name(const std::string & name);
 

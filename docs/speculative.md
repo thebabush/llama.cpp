@@ -113,6 +113,34 @@ an equal mixture of the selector probabilities and the probabilities conditioned
 every token. Fixed seeds can give different text compared with the default sampler. Greedy, adaptive-p, mirostat and
 backend sampling keep their usual draws. Use `--no-spec-draft-tree-noise` to opt out.
 
+### Packing a Glimmer target and DFlash2 draft
+
+This fork can load both models from one local file. Run the packer from the repository root with the Python
+dependencies of `gguf-py` installed. It takes two single-file GGUF v3 inputs with 32-byte alignment.
+
+```sh
+python3 scripts/gguf-pack-dflash.py target.gguf draft.gguf glimmer.gguf \
+    --chat-template models/templates/muse-glimmer-1.5.jinja
+llama-server -m glimmer.gguf --spec-type draft-dflash2 --spec-draft-tree \
+    --spec-draft-tree-noise --spec-draft-n-max 7 -np 1 -c 131072
+```
+
+The packer checks the token tables, embedding dimensions and selector, then compares every target tensor and the
+entire draft with their sources before publishing the file. Add `--verify-only` to check an existing bundle.
+Omit `--chat-template` to preserve the original target template. Use `--mmproj` separately for image and video input.
+
+The first GGUF contains the target and one extra uint64 field, `llama.cpp.dflash2.size`. Its value is the byte
+length of a complete second GGUF that starts immediately after the final padded tensor. The draft retains its own
+tokenizer metadata and mask token. Both models use the same file without extracting a temporary draft.
+This trailer is a fork extension. Readers that ignore trailing data can use the target alone. Tools that rewrite,
+split or requantize the target may discard the draft. Repack from the separate models after such changes.
+The loader uses the embedded draft only for `draft-dflash` or `draft-dflash2` when no external draft was provided.
+
+On macOS, [serve-glimmer.sh](../scripts/serve-glimmer.sh) starts the Metal server on loopback and opens the WebUI
+once it is ready. Set `GLIMMER_MODELS` to the directory containing the files named in the script and `LLAMA_SERVER`
+to this fork's server binary. Use `OPEN_UI=0` for headless use. `PORT` and `CTX` override 8080 and 131072.
+Ctrl-C or SIGTERM stops the server.
+
 See:
 
 - #27816, #30663

@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <random>
 #include <unordered_map>
@@ -341,9 +342,12 @@ static int test_tree_support() {
         return 1;
     }
     ggml_context_ptr ctx(ggml_init({ 4096, nullptr, false }));
-    auto file = [&](const char * name, const char * tensor) {
+    auto file = [&](const char * name, const char * tensor, uint64_t draft_size = 0) {
         gguf_context_ptr meta(gguf_init_empty());
-        gguf_set_val_str(meta.get(), "general.architecture", "dflash");
+        gguf_set_val_str(meta.get(), "general.architecture", draft_size ? "muse-glimmer" : "dflash");
+        if (draft_size) {
+            gguf_set_val_u64(meta.get(), "llama.cpp.dflash2.size", draft_size);
+        }
         auto * t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
         ggml_set_name(t, tensor);
         *static_cast<float *>(t->data) = 0.0f;
@@ -365,6 +369,37 @@ static int test_tree_support() {
     params.draft.probabilistic = false;
     params.draft.mparams.shards.push_back(file("markov.gguf", "markov_w1.weight"));
     ok &= !common_speculative_supports_tree(params);
+
+    const auto & selector = params.draft.mparams.shards.front();
+    const auto bundle = file("bundle.gguf", "output.weight", fs::file_size(selector));
+    const auto offset = fs::file_size(bundle);
+    {
+        std::ifstream in(selector, std::ios::binary);
+        std::ofstream out(bundle, std::ios::binary | std::ios::app);
+        out << in.rdbuf();
+        GGML_ASSERT(out.good());
+    }
+    common_params bundled;
+    bundled.model.path = bundle;
+    common_speculative_resolve_embedded_draft(bundled);
+    ok &= !bundled.speculative.has_dft(); // no speculation requested
+    bundled.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+    auto & model = bundled.speculative.draft.mparams;
+    model.path = selector;
+    common_speculative_resolve_embedded_draft(bundled);
+    ok &= model.path == selector && model.gguf_offset == 0; // external draft wins
+    model = {};
+    common_speculative_resolve_embedded_draft(bundled);
+    ok &= model.path == bundle && model.gguf_offset == offset;
+    ok &= common_speculative_supports_tree(bundled.speculative);
+    model = {};
+    fs::resize_file(bundle, fs::file_size(bundle) - 1);
+    try {
+        common_speculative_resolve_embedded_draft(bundled);
+        ok = false;
+    } catch (const std::invalid_argument &) {
+        ok &= !bundled.speculative.has_dft();
+    }
     fs::remove_all(dir);
     if (!ok) {
         LOG_ERR("unexpected draft tree support based on the sidecar headers\n");

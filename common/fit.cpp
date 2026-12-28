@@ -65,14 +65,15 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         common_fit_loaded * loaded,
-        ggml_log_level log_level) { // log_level goes last
+        ggml_log_level log_level,
+        uint64_t gguf_offset = 0) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = common_model_load(paths_model, mparams_copy);
+    llama_model * model = common_model_load(paths_model, mparams_copy, gguf_offset);
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
     }
@@ -258,9 +259,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         common_fit_loaded * loaded,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        uint64_t gguf_offset) {
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, loaded, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, loaded, log_level, gguf_offset);
 
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
@@ -339,7 +341,8 @@ static void common_params_fit_impl(
                 cparams_extra.ctx_other = loaded_main.ctx.get();
 
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, &cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, nullptr, log_level);
+                    extra->paths_model, extra->mparams, &cparams_extra, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, nullptr,
+                    log_level, extra->gguf_offset);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());

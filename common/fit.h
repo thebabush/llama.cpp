@@ -24,6 +24,7 @@ struct common_fit_extra_model {
     llama_context_params * cparams;
     bool shares_model;
     bool shares_compute;
+    uint64_t gguf_offset = 0;
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -125,4 +126,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                   common_fit_loaded * loaded,
-                     ggml_log_level   log_level); // log_level goes last
+                     ggml_log_level   log_level,
+                           uint64_t   gguf_offset = 0);

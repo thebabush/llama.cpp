@@ -3175,6 +3175,51 @@ common_speculative_type common_speculative_type_from_name(const std::string & na
     return it->second;
 }
 
+void common_speculative_resolve_embedded_draft(common_params & params) {
+    auto & spec = params.speculative;
+    if (spec.has_dft() || params.model.path.empty() || params.model.get_paths().size() != 1 ||
+            std::none_of(spec.types.begin(), spec.types.end(), [](common_speculative_type type) {
+                return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            })) {
+        return;
+    }
+
+    // A regular GGUF comes first. The optional draft starts immediately after
+    // its last padded tensor, so stale metadata cannot redirect us into weights.
+    const auto & path = params.model.path;
+    gguf_context_ptr target(gguf_init_from_file(path.c_str(), { true, nullptr }));
+    const int64_t key = target ? gguf_find_key(target.get(), "llama.cpp.dflash2.size") : -1;
+    if (key < 0) {
+        return;
+    }
+    const int64_t last = gguf_get_n_tensors(target.get()) - 1;
+    if (last < 0 || gguf_get_kv_type(target.get(), key) != GGUF_TYPE_UINT64 ||
+            gguf_get_alignment(target.get()) != 32 || gguf_find_key(target.get(), "split.count") >= 0) {
+        throw std::invalid_argument("invalid embedded DFlash2 target header");
+    }
+    const uint64_t size = gguf_get_val_u64(target.get(), key);
+    const uint64_t total = std::filesystem::file_size(std::filesystem::u8path(path));
+    const uint64_t data = gguf_get_data_offset(target.get());
+    const uint64_t pos = gguf_get_tensor_offset(target.get(), last);
+    const uint64_t len = gguf_get_tensor_size(target.get(), last);
+    if (size == 0 || size >= total || data > total - size || pos > total - size - data ||
+            len > total - size - data - pos || total - size - data - pos - len >= 32 || (total - size) % 32 != 0) {
+        throw std::invalid_argument("truncated or misaligned embedded DFlash2 model");
+    }
+    auto input = common_model_open(path, total - size);
+    gguf_context_ptr draft(input ? gguf_init_from_file_ptr(input.get(), { true, nullptr }) : nullptr);
+    const int64_t arch = draft ? gguf_find_key(draft.get(), "general.architecture") : -1;
+    if (arch < 0 || gguf_get_kv_type(draft.get(), arch) != GGUF_TYPE_STRING ||
+            std::string(gguf_get_val_str(draft.get(), arch)) != "dflash" ||
+            gguf_find_tensor(draft.get(), "selector_hidden.weight") < 0 ||
+            gguf_find_key(draft.get(), "split.count") >= 0) {
+        throw std::invalid_argument("invalid embedded DFlash2 model");
+    }
+    spec.draft.mparams.path = path;
+    spec.draft.mparams.gguf_offset = total - size;
+    SPC_INF("found embedded DFlash2 model at offset %" PRIu64 " (%" PRIu64 " bytes)\n", total - size, size);
+}
+
 bool common_speculative_supports_tree(const common_params_speculative & params) {
     if (!params.has_dft() || params.draft.probabilistic ||
             std::none_of(params.types.begin(), params.types.end(), [](common_speculative_type type) {
@@ -3187,7 +3232,8 @@ bool common_speculative_supports_tree(const common_params_speculative & params) 
     // and Markov head precedence in src/models/dflash.cpp.
     bool selector = false;
     for (const auto & path : params.draft.mparams.get_paths()) {
-        gguf_context_ptr file(gguf_init_from_file(path.c_str(), { true, nullptr }));
+        auto input = common_model_open(path, params.draft.mparams.gguf_offset);
+        gguf_context_ptr file(input ? gguf_init_from_file_ptr(input.get(), { true, nullptr }) : nullptr);
         if (!file || gguf_find_tensor(file.get(), "markov_w1.weight") >= 0) {
             return false;
         }
@@ -3489,7 +3535,8 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
-        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
+        llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams,
+                                                   params.speculative.draft.mparams.gguf_offset);
         if (model_dft == NULL) {
             LOG_ERR("%s: failed to load draft model, '%s'\n", __func__, model_path.c_str());
             return;
