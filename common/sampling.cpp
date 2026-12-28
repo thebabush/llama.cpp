@@ -109,6 +109,31 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// finalizer of splitmix64
+static uint64_t hash_mix(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+void common_sampler_noise::accept(llama_token id) {
+    if (enabled) {
+        prefix = hash_mix(prefix ^ 0x6a09e667f3bcc909ull ^ uint32_t(id));
+    }
+    ++pos;
+}
+
+float common_sampler_noise::get(int64_t pos, llama_token id) const {
+    const uint64_t key = hash_mix(hash_mix(seed) ^ prefix);
+    const uint64_t h = hash_mix(hash_mix(key ^ (uint64_t) pos) ^ (uint64_t) id);
+
+    // 52 bits, so that u is never rounded to 0 or 1
+    const double u = ((double) (h >> 12) + 0.5) / (double) (1ull << 52);
+
+    return (float) -std::log(-std::log(u));
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -125,10 +150,33 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    common_sampler_noise noise;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
+
+        // the default seed changes on reset
+        noise.seed = llama_sampler_get_seed(chain);
+        noise.pos  = 0;
+        noise.prefix = 0;
+    }
+
+    // replace the token selected by the chain
+    void select_with_noise(int64_t pos) {
+        if (!noise.enabled) {
+            return;
+        }
+
+        float best = -INFINITY;
+        for (size_t i = 0; i < cur_p.size; ++i) {
+            const float score = cur_p.data[i].logit + noise.get(pos, cur_p.data[i].id);
+            if (score > best) {
+                best = score;
+                cur_p.selected = i;
+            }
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -217,6 +265,8 @@ struct common_sampler * common_sampler_init(
     llama_sampler * grmr = nullptr;
     llama_sampler * rbudget = nullptr;
     llama_sampler * chain = llama_sampler_chain_init(lparams);
+
+    bool use_noise = false; // only if the chain ends with `dist`
 
     std::vector<llama_sampler *> samplers;
 
@@ -412,6 +462,7 @@ struct common_sampler * common_sampler_init(
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            use_noise = params.shared_noise && !greedy && params.temp > 0.0f && !params.backend_sampling;
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -449,6 +500,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .noise   = */ { use_noise, llama_sampler_get_seed(chain), 0 },
     };
 
     return result;
@@ -513,6 +565,8 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     llama_sampler_accept(gsmpl->chain, token);
 
     gsmpl->prev.push_back(token);
+
+    gsmpl->noise.accept(token);
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {
@@ -533,6 +587,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .noise   = */ gsmpl->noise,
     };
 }
 
@@ -554,6 +609,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->noise      = src->noise;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -657,6 +713,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_sampler_apply(chain, &cur_p);
 
+    gsmpl->select_with_noise(gsmpl->noise.pos);
+
     id = cur_p.data[cur_p.selected].id;
 
     if (grammar_first || !grammar_should_apply(gsmpl)) {
@@ -687,6 +745,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+
+    // the rejected draw makes some noise values of this position more likely, so take the noise of an unused (negative) position
+    gsmpl->select_with_noise(-1 - gsmpl->noise.pos);
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 
@@ -896,6 +957,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
     return llama_sampler_get_seed(gsmpl->chain);
+}
+
+common_sampler_noise common_sampler_get_noise(const struct common_sampler * gsmpl) {
+    return gsmpl->noise;
 }
 
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {

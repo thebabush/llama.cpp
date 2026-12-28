@@ -97,6 +97,23 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
+// the noise of the final draw, which picks the candidate with the largest logit + noise (same distribution as sampling from the softmax)
+// it depends on the seed, prefix, position and candidate, so a drafter can compute the noise the target will use
+struct common_sampler_noise {
+    bool     enabled = false;
+    uint32_t seed    = 0;
+    int64_t  pos     = 0; // number of tokens accepted before the token to draw
+
+    uint64_t prefix = 0;
+
+    void accept(llama_token id);
+    // Gumbel(0, 1) noise of a token at a position
+    float get(int64_t pos, llama_token id) const;
+};
+
+// the noise of the next draw, disabled if the sampler does not use it
+struct common_sampler_noise common_sampler_get_noise(const struct common_sampler * gsmpl);
+
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 

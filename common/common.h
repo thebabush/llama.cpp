@@ -308,6 +308,8 @@ struct common_params_sampling {
 
     bool backend_sampling = false;
 
+    bool shared_noise = false; // make the final draw with noise that a draft tree can compute too, the distribution is the same
+
     // print the parameters into a string
     std::string print() const;
 };

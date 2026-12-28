@@ -4479,6 +4479,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE"));
     add_opt(common_arg(
+        {"--spec-draft-tree-noise"},
+        {"--no-spec-draft-tree-noise"},
+        string_format("share prefix-dependent draws with the DFlash2 tree at positive temperature (changes seeded output) (default: %s)",
+                      params.sampling.shared_noise ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.sampling.shared_noise = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE_NOISE"));
+    add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",

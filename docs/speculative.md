@@ -107,6 +107,12 @@ With `--spec-draft-tree`, the same number of tokens is spent on a tree of the mo
 `llama-server` can verify a tree, other programs still get a chain. It is ignored with `--spec-draft-sampling probabilistic`.
 The branches use spare sequences of the target context, so more than one slot needs `--kv-unified`, and a sliding window (SWA) cache takes more memory.
 
+With `--spec-draft-tree-noise`, the target uses Gumbel-max for ordinary distribution sampling at positive temperature.
+Each draw depends on the seed, accepted prefix, position and candidate token. The DFlash2 tree ranks each branch using
+an equal mixture of the selector probabilities and the probabilities conditioned on that draw. The target still verifies
+every token. Fixed seeds can give different text compared with the default sampler. Greedy, adaptive-p, mirostat and
+backend sampling keep their usual draws. Use `--no-spec-draft-tree-noise` to opt out.
+
 See:
 
 - #27816, #30663

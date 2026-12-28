@@ -773,21 +773,6 @@ struct server_slot {
         return std::find(spec_parent.begin(), spec_parent.end(), i) == spec_parent.end();
     }
 
-    // remove the last tokens of a draft tree until there is a sequence for each leaf
-    void limit_spec_tree() {
-        const auto n_leaf = [&]() {
-            int32_t res = 0;
-            for (size_t i = 0; i < spec_parent.size(); ++i) {
-                res += is_spec_leaf(i);
-            }
-            return res;
-        };
-        while (n_leaf() > 1 + n_seq_spare) {
-            spec_draft.pop_back();
-            spec_parent.pop_back();
-        }
-    }
-
     // each leaf has a sequence, a token belongs to the sequences of all leaves below it
     bool add_spec_tree(server_batch & batch) {
         const int32_t n_draft = spec_draft.size();
@@ -1476,8 +1461,8 @@ private:
             const int32_t n_spare = std::clamp(params_base.speculative.draft.n_max - 1, 0, SPEC_TREE_SEQ_SPARE_MAX);
 
             const char * reason = nullptr;
-            if (!has_draft) {
-                reason = "it needs a draft-dflash2 model";
+            if (!common_speculative_supports_tree(params_base.speculative)) {
+                reason = "it needs a DFlash2 selector and deterministic drafting";
             } else if (params_base.speculative.has_synth()) {
                 reason = "not compatible with synthetic acceptance";
             } else if (params_base.sampling.backend_sampling) {
@@ -1491,7 +1476,7 @@ private:
             if (reason) {
                 SRV_WRN("--spec-draft-tree is disabled: %s\n", reason);
                 params_base.speculative.draft.tree = false;
-            } else if (!params_base.speculative.draft.probabilistic) {
+            } else {
                 params_base.n_seq_spare = n_spare;
             }
         }
@@ -1773,6 +1758,16 @@ private:
         if (params_base.speculative.draft.tree && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
             SRV_WRN("%s", "--spec-draft-tree is disabled: the context cannot remove a part of a sequence\n");
             params_base.speculative.draft.tree = false;
+            if (params_base.n_seq_spare > 0) {
+                // An unusual backend may behave differently at the real batch
+                // size than in the small probe. Drop the unused cache as well.
+                common_params retry = params;
+                retry.speculative.draft.tree    = false;
+                retry.speculative.draft.ctx_tgt = nullptr;
+                retry.speculative.draft.ctx_dft = nullptr;
+                destroy();
+                return load_model(retry);
+            }
         }
 
         // setup slots
@@ -4424,6 +4419,8 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                             /* .result_parent = */ spec_tree ? &slot.spec_parent : nullptr,
+                            /* .noise    = */ common_sampler_get_noise(slot.smpl.get()),
+                            /* .max_leaves = */ 1 + slot.n_seq_spare,
                         };
 
                         drafting.push_back(&slot);
@@ -4443,8 +4440,6 @@ private:
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
-
-            slot.limit_spec_tree();
 
             slot.stats.n_draft_tokens += draft.size();
 

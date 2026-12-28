@@ -1713,11 +1713,20 @@ struct common_speculative_tree_path {
 
 void common_speculative_build_tree(
         const float * lattice, size_t n_stride, int32_t n_pos, int32_t top_k, int32_t n_nodes, float p_min,
-        llama_tokens & tokens, std::vector<int32_t> & parents) {
+        llama_tokens & tokens, std::vector<int32_t> & parents,
+        const common_sampler_noise & noise, float temp, int32_t max_leaves) {
     tokens.clear();
     parents.clear();
 
     std::priority_queue<common_speculative_tree_path> heap;
+
+    const bool coupled = noise.enabled && temp > 0.0f;
+    std::vector<float> noisy(coupled ? top_k : 0);
+    // Store only prefixes of nodes actually popped from the heap.
+    std::vector<common_sampler_noise> states;
+    if (coupled) {
+        states.reserve(n_nodes);
+    }
 
     auto push_children = [&](int32_t parent, int32_t pos, int32_t predecessor, float logp) {
         const float * row    = lattice + (size_t) pos * n_stride;
@@ -1729,6 +1738,28 @@ void common_speculative_build_tree(
             sum += std::exp((scores[k] - score_max) / SPEC_TREE_TEMP);
         }
         const float log_sum = std::log(sum);
+        if (coupled) {
+            // Mix the selector distribution with the one tilted by the target
+            // draw at this prefix. Siblings at the same depth have different draws.
+            const auto & state = parent < 0 ? noise : states[parent];
+            for (int32_t k = 0; k < top_k; ++k) {
+                const float log_q = (scores[k] - score_max) / SPEC_TREE_TEMP - log_sum;
+                noisy[k] = log_q / temp + state.get(state.pos, (llama_token) row[k]);
+            }
+            const float max_noisy = *std::max_element(noisy.begin(), noisy.end());
+            float sum_noisy = 0.0f;
+            for (float & v : noisy) {
+                v = std::exp(v - max_noisy);
+                sum_noisy += v;
+            }
+            for (int32_t k = 0; k < top_k; ++k) {
+                const float q = std::exp((scores[k] - score_max) / SPEC_TREE_TEMP - log_sum);
+                const float p = 0.5f * q + 0.5f * noisy[k] / sum_noisy;
+                heap.push({ logp + std::log(p), pos, k, parent, (llama_token) row[k] });
+            }
+            return;
+        }
+
         for (int32_t k = 0; k < top_k; ++k) {
             heap.push({ logp + (scores[k] - score_max) / SPEC_TREE_TEMP - log_sum, pos, k, parent, (llama_token) row[k] });
         }
@@ -1738,6 +1769,7 @@ void common_speculative_build_tree(
         push_children(-1, 0, 0, 0.0f);
     }
 
+    int32_t leaves = 0;
     while ((int32_t) tokens.size() < n_nodes && !heap.empty()) {
         const common_speculative_tree_path path = heap.top();
         heap.pop();
@@ -1746,10 +1778,26 @@ void common_speculative_build_tree(
             break;
         }
 
+        // Extending a leaf reuses its sequence. A sibling needs another one.
+        // Skip unaffordable siblings, but let lower-ranked paths extend leaves.
+        // The drafter applies its n_min check to this final bounded tree.
+        if (max_leaves > 0 && max_leaves < n_nodes &&
+                (path.parent < 0 || std::find(parents.begin(), parents.end(), path.parent) != parents.end())) {
+            if (leaves == max_leaves) {
+                continue;
+            }
+            ++leaves;
+        }
+
         const int32_t node = (int32_t) tokens.size();
         tokens.push_back(path.id);
         parents.push_back(path.parent);
 
+        if (coupled) {
+            auto next = path.parent < 0 ? noise : states[path.parent];
+            next.accept(path.id);
+            states.push_back(next);
+        }
         if (path.pos + 1 < n_pos) {
             push_children(node, path.pos + 1, path.cand, path.logp);
         }
@@ -1850,7 +1898,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             if (params.tree && dp.result_parent) {
                 common_speculative_build_tree(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_block_tokens - 1,
-                        selector_top_k, params.n_max, params.p_min, result, *dp.result_parent);
+                        selector_top_k, params.n_max, params.p_min, result, *dp.result_parent, dp.noise, dp.temp, dp.max_leaves);
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                     dp.result_parent->clear();
@@ -3125,6 +3173,34 @@ common_speculative_type common_speculative_type_from_name(const std::string & na
         return COMMON_SPECULATIVE_TYPE_COUNT;
     }
     return it->second;
+}
+
+bool common_speculative_supports_tree(const common_params_speculative & params) {
+    if (!params.has_dft() || params.draft.probabilistic ||
+            std::none_of(params.types.begin(), params.types.end(), [](common_speculative_type type) {
+                return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            })) {
+        return false;
+    }
+
+    // draft-dflash chooses its driver from the weights. Match the selector
+    // and Markov head precedence in src/models/dflash.cpp.
+    bool selector = false;
+    for (const auto & path : params.draft.mparams.get_paths()) {
+        gguf_context_ptr file(gguf_init_from_file(path.c_str(), { true, nullptr }));
+        if (!file || gguf_find_tensor(file.get(), "markov_w1.weight") >= 0) {
+            return false;
+        }
+        if (path == params.draft.mparams.path) {
+            const int64_t arch = gguf_find_key(file.get(), "general.architecture");
+            if (arch < 0 || gguf_get_kv_type(file.get(), arch) != GGUF_TYPE_STRING ||
+                    std::string(gguf_get_val_str(file.get(), arch)) != "dflash") {
+                return false;
+            }
+        }
+        selector |= gguf_find_tensor(file.get(), "selector_hidden.weight") >= 0;
+    }
+    return selector;
 }
 
 std::vector<common_speculative_type> common_speculative_types_from_gguf(const std::string & path) {

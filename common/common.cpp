@@ -1810,6 +1810,27 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    // Spare sequences increase the size of SWA and recurrent caches. Probe a
+    // single sequence with the target's actual memory backend before committing
+    // that space. The server still checks the final, paired context at startup.
+    if (params.n_seq_spare > 0 && !params.no_alloc) {
+        auto probe_params = cparams;
+        probe_params.n_seq_max             = 1;
+        probe_params.n_ctx                 = 256;
+        probe_params.n_batch               = 2;
+        probe_params.n_ubatch              = 2;
+        probe_params.n_outputs_max         = 2;
+        probe_params.n_outputs_max_per_seq = 2;
+        llama_context_ptr probe(llama_init_from_model(model, probe_params));
+        if (!probe || common_context_can_seq_rm(probe.get()) != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+            COM_WRN("%s", "draft trees require partial sequence removal, skipping spare sequences\n");
+            params.n_seq_spare = 0;
+            params.speculative.draft.tree = false;
+            cparams.kv_unified = params.kv_unified;
+            cparams.n_seq_max  = params.n_parallel;
+        }
+    }
+
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     // these decision models return a score for each token via the embeddings output

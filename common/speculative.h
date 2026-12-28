@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "sampling.h"
 
 struct common_speculative;
 
@@ -16,6 +17,9 @@ std::vector<enum common_speculative_type> common_speculative_types_from_names(co
 
 // infer the spec types from the GGUF metadata of a draft model; empty if unknown
 std::vector<enum common_speculative_type> common_speculative_types_from_gguf(const std::string & path);
+
+// Check the selected driver and sidecar header before sizing a target KV cache.
+bool common_speculative_supports_tree(const common_params_speculative & params);
 
 // convert string to type
 enum common_speculative_type common_speculative_type_from_name(const std::string & name);
@@ -83,6 +87,12 @@ struct common_speculative_draft_params {
     // index in result of each token's parent (-1: id_last), parents come first; set it to let draft-dflash2 draft a tree
     // left empty when the draft is a chain
     std::vector<int32_t> * result_parent = nullptr;
+
+    // the noise of the target's next draw, if enabled a draft tree prefers the tokens it favors
+    common_sampler_noise noise = {};
+
+    // Number of target sequences available to this tree. Zero means no limit.
+    int32_t max_leaves = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -90,9 +100,11 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // build the draft tree with the most probable paths of a lattice, best path first
 // lattice: n_pos rows, n_stride floats apart, each has top_k token ids and then a top_k x top_k matrix score[predecessor][candidate]
 // stops at n_nodes tokens, or when the probability of the next path is below p_min
+// noise: of the target's draw at the first position, if enabled it is mixed into the probabilities (temp: the target's)
 void common_speculative_build_tree(
         const float * lattice, size_t n_stride, int32_t n_pos, int32_t top_k, int32_t n_nodes, float p_min,
-        llama_tokens & tokens, std::vector<int32_t> & parents);
+        llama_tokens & tokens, std::vector<int32_t> & parents,
+        const common_sampler_noise & noise = {}, float temp = 1.0f, int32_t max_leaves = 0);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
